@@ -16,6 +16,7 @@ import pytest
 
 from app.config import Settings
 from app.db import create_pool
+from app.dialogs import ChatState, ChatStore
 from app.health import HealthState, health_result
 from scripts.common import CommandError, run_command
 
@@ -119,4 +120,60 @@ async def test_real_db_password_restart_health_and_persistence(database):
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+        await pool.close()
+
+
+async def test_chat_history_and_settings_persist_and_are_isolated(database):
+    # Arrange
+    settings, _, _, _ = database
+    pool = await create_pool(settings)
+    try:
+        store = ChatStore(pool)
+        await store.init()
+        await store.set_mode(100, "translate")
+        await store.set_temperature(100, 0.7)
+        first = await store.save_message(100, "user", "Переведи слово «кот».")
+        await store.save_message(100, "assistant", "Cat", reply_to=first)
+        await store.save_message(100, "user", "Запрос завершился ошибкой")
+        second = await store.save_message(100, "user", "А слово «собака»?")
+        await store.save_message(100, "assistant", "Dog", reply_to=second)
+        other = await store.save_message(200, "user", "Что такое Python?")
+        await store.save_message(200, "assistant", "Язык программирования", reply_to=other)
+    finally:
+        await pool.close()
+
+    # Act / Assert: a new application instance sees persisted settings and complete turns.
+    pool = await create_pool(settings)
+    try:
+        store = ChatStore(pool)
+        await store.init()
+        assert await store.state(100) == ChatState(mode="translate", temperature=0.7)
+        assert await store.state(200) == ChatState()
+        newest = [
+            {"role": "user", "content": "А слово «собака»?"},
+            {"role": "assistant", "content": "Dog"},
+        ]
+        assert await store.history(100, 3) == newest
+        assert await store.history(100, 10) == [
+            {"role": "user", "content": "Переведи слово «кот»."},
+            {"role": "assistant", "content": "Cat"},
+            *newest,
+        ]
+        other_history = [
+            {"role": "user", "content": "Что такое Python?"},
+            {"role": "assistant", "content": "Язык программирования"},
+        ]
+        assert await store.history(200, 10) == other_history
+
+        # Act / Assert: reset keeps settings, switching mode keeps temperature.
+        await store.reset(100)
+        assert await store.history(100, 10) == []
+        assert await store.state(100) == ChatState(mode="translate", temperature=0.7)
+        pending = await store.save_message(100, "user", "Снова переведи текст.")
+        await store.save_message(100, "assistant", "Translated text", reply_to=pending)
+        await store.set_mode(100, "study")
+        assert await store.history(100, 10) == []
+        assert await store.state(100) == ChatState(mode="study", temperature=0.7)
+        assert await store.history(200, 10) == other_history
+    finally:
         await pool.close()

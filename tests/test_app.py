@@ -87,6 +87,36 @@ def test_settings_environment_overrides_file(tmp_path):
     assert TOKEN not in repr(config)
 
 
+def test_llm_config_requires_credentials_without_exposing_them(tmp_path):
+    path = tmp_path / ".env"
+    values = {
+        "BOT_TOKEN": TOKEN,
+        "POSTGRES_PASSWORD": "secret-db",
+        "LLM_BASE_URL": "http://127.0.0.1:11434/v1/",
+        "LLM_API_KEY": "secret-llm",
+        "LLM_MODEL": "test-model",
+    }
+    settings = Settings.load(path, environ=values)
+    settings.require_llm()
+    assert settings.llm_base_url == "http://127.0.0.1:11434/v1"
+    assert settings.llm_model == "test-model"
+    assert "secret-llm" not in repr(settings)
+
+    settings = Settings.load(path, environ={**values, "LLM_API_KEY": ""})
+    with pytest.raises(ConfigError, match="LLM_API_KEY"):
+        settings.require_llm()
+
+
+def test_llm_config_rejects_credentials_in_base_url(tmp_path):
+    url = "https://user:secret-llm@example.test/v1"
+    with pytest.raises(ConfigError, match="LLM_BASE_URL") as error:
+        Settings.load(
+            tmp_path / ".env",
+            environ={"BOT_TOKEN": TOKEN, "POSTGRES_PASSWORD": "test", "LLM_BASE_URL": url},
+        )
+    assert "secret-llm" not in str(error.value)
+
+
 @pytest.mark.parametrize("value", ["abc", "0", "65536"])
 def test_invalid_port_has_safe_error(tmp_path, value):
     # Arrange

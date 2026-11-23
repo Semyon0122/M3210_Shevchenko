@@ -1,0 +1,135 @@
+"""Telegram-команды и обработка запросов к ассистенту."""
+
+import asyncio
+from contextlib import suppress
+
+from aiogram import Bot, F, Router
+from aiogram.enums import ChatAction, ChatType, MessageEntityType
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command, CommandObject
+from aiogram.types import Message
+
+from app.config import Settings
+from app.dialogs import ChatStore, ContextLimitError, build_messages
+from app.llm import ModelClient, ModelError
+from app.prompts import MODE_PROMPTS
+
+TEMPERATURES = {"0.0": 0.0, "0.3": 0.3, "0.7": 0.7, "1.0": 1.0}
+TELEGRAM_TEXT_LIMIT = 4096
+HELP_TEXT = (
+    "Я учебный AI-ассистент. Напишите вопрос, чтобы начать.\n\n"
+    "/study — объяснения по программированию\n"
+    "/translate — перевод на указанный язык\n"
+    "/quiz — викторина по вашей теме\n"
+    "/settings — режим, модель и температура\n"
+    "/settings 0.7 — установить температуру\n"
+    "/reset — очистить историю"
+)
+MODEL_ERROR_TEXT = "Не удалось получить ответ от модели. Попробуйте ещё раз позже."
+CONTEXT_ERROR_TEXT = (
+    "Запрос не помещается в контекст модели. Сократите сообщение и отправьте снова."
+)
+
+
+async def show_help(message: Message) -> None:
+    await message.answer(HELP_TEXT, parse_mode=None)
+
+
+async def switch_mode(message: Message, command: CommandObject, store: ChatStore) -> None:
+    chat_id = message.chat.id
+    mode = command.command
+    async with store.lock(chat_id):
+        await store.set_mode(chat_id, mode)
+        await message.answer(f"Режим /{mode} включён. История очищена.", parse_mode=None)
+
+
+async def show_or_set_temperature(
+    message: Message, command: CommandObject, store: ChatStore, model: ModelClient
+) -> None:
+    argument = (command.args or "").strip()
+    chat_id = message.chat.id
+    if argument and argument not in TEMPERATURES:
+        await message.answer(
+            "Допустимые значения: 0.0, 0.3, 0.7 и 1.0. Пример: /settings 0.7",
+            parse_mode=None,
+        )
+        return
+    async with store.lock(chat_id):
+        if argument:
+            await store.set_temperature(chat_id, TEMPERATURES[argument])
+            await message.answer(f"Температура установлена на {argument}.", parse_mode=None)
+            return
+        state = await store.state(chat_id)
+        await message.answer(
+            f"Режим: /{state.mode}\n"
+            f"Модель: {model.name}\n"
+            f"Температура: {state.temperature:.1f}\n\n"
+            "Чтобы изменить её, отправьте /settings 0.7. "
+            "Доступны 0.0, 0.3, 0.7 и 1.0.",
+            parse_mode=None,
+        )
+
+
+async def reset_history(message: Message, store: ChatStore) -> None:
+    chat_id = message.chat.id
+    async with store.lock(chat_id):
+        await store.reset(chat_id)
+        await message.answer("История очищена. Режим и температура сохранены.", parse_mode=None)
+
+
+async def show_typing(bot: Bot, chat_id: int) -> None:
+    await asyncio.sleep(0.5)
+    with suppress(TelegramAPIError):
+        while True:
+            await bot.send_chat_action(chat_id, ChatAction.TYPING, request_timeout=3)
+            await asyncio.sleep(4)
+
+
+async def answer_text(
+    message: Message, bot: Bot, store: ChatStore, model: ModelClient, settings: Settings
+) -> None:
+    prompt = message.text
+    if not prompt or not prompt.strip():
+        return
+    chat_id = message.chat.id
+    async with store.lock(chat_id):
+        state = await store.state(chat_id)
+        history = await store.history(chat_id, settings.history_max_messages)
+        user_message_id = await store.save_message(chat_id, "user", prompt)
+        try:
+            messages = build_messages(
+                MODE_PROMPTS[state.mode], history, prompt, settings.history_max_chars
+            )
+        except ContextLimitError:
+            await message.answer(CONTEXT_ERROR_TEXT, parse_mode=None)
+            return
+        typing = asyncio.create_task(show_typing(bot, chat_id))
+        try:
+            reply = await model.complete(messages, state.temperature)
+        except ModelError:
+            reply = ""
+        finally:
+            typing.cancel()
+            await asyncio.gather(typing, return_exceptions=True)
+        if not reply.strip():
+            await message.answer(MODEL_ERROR_TEXT, parse_mode=None)
+            return
+        await store.save_message(chat_id, "assistant", reply, reply_to=user_message_id)
+        for start in range(0, len(reply), TELEGRAM_TEXT_LIMIT):
+            await message.answer(reply[start : start + TELEGRAM_TEXT_LIMIT], parse_mode=None)
+
+
+def create_router() -> Router:
+    router = Router(name="assistant")
+    router.message.filter(F.chat.type == ChatType.PRIVATE, F.text)
+    router.message.register(show_help, Command("start"))
+    router.message.register(switch_mode, Command(*MODE_PROMPTS))
+    router.message.register(show_or_set_temperature, Command("settings"))
+    router.message.register(reset_history, Command("reset"))
+    router.message.register(
+        show_help,
+        F.entities[0].type == MessageEntityType.BOT_COMMAND,
+        F.entities[0].offset == 0,
+    )
+    router.message.register(answer_text)
+    return router
