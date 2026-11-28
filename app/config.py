@@ -25,6 +25,21 @@ class Settings:
     postgres_user: str = "bot"
     log_level: str = "INFO"
     health_port: int = 8080
+    llm_base_url: str = field(default="", repr=False)
+    llm_api_key: str = field(default="", repr=False)
+    llm_model: str = ""
+    llm_timeout: int = 90
+    history_max_messages: int = 12
+    history_max_chars: int = 12000
+
+    def require_llm(self) -> None:
+        for name, value in {
+            "LLM_BASE_URL": self.llm_base_url,
+            "LLM_API_KEY": self.llm_api_key,
+            "LLM_MODEL": self.llm_model,
+        }.items():
+            if not value:
+                raise ConfigError(f"{name}: задайте параметр языковой модели в .env.")
 
     @classmethod
     def load(
@@ -38,14 +53,14 @@ class Settings:
         def value(key: str, default: str = "") -> str:
             return values.get(key) or default
 
-        def port(key: str, default: str) -> int:
+        def integer(key: str, default: str, maximum: int, description: str) -> int:
             try:
                 result = int(value(key, default))
-                if not 1 <= result <= 65535:
+                if not 1 <= result <= maximum:
                     raise ValueError
                 return result
             except ValueError:
-                raise ConfigError(f"{key}: нужен номер порта от 1 до 65535.") from None
+                raise ConfigError(f"{key}: {description} от 1 до {maximum}.") from None
 
         token = value("BOT_TOKEN")
         try:
@@ -76,14 +91,41 @@ class Settings:
         level = value("LOG_LEVEL", "INFO").upper()
         if level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
             raise ConfigError("LOG_LEVEL: используйте DEBUG, INFO, WARNING, ERROR или CRITICAL.")
+        llm_base_url = value("LLM_BASE_URL").strip().rstrip("/")
+        if llm_base_url:
+            try:
+                parsed = urlsplit(llm_base_url)
+                if (
+                    parsed.scheme not in {"http", "https"}
+                    or not parsed.hostname
+                    or parsed.username is not None
+                    or parsed.port == 0
+                    or parsed.query
+                    or parsed.fragment
+                    or parsed.path.endswith("/chat/completions")
+                    or any(char.isspace() for char in llm_base_url)
+                ):
+                    raise ValueError
+            except ValueError:
+                raise ConfigError(
+                    "LLM_BASE_URL: укажите базовый URL HTTP(S) API без ключа и /chat/completions."
+                ) from None
         return cls(
             bot_token=token,
             postgres_password=password,
             telegram_proxy_url=proxy,
             postgres_host=value("POSTGRES_HOST", "127.0.0.1"),
-            postgres_port=port("POSTGRES_PORT", "5432"),
+            postgres_port=integer("POSTGRES_PORT", "5432", 65535, "нужен номер порта"),
             postgres_db=value("POSTGRES_DB", "bot"),
             postgres_user=value("POSTGRES_USER", "bot"),
             log_level=level,
-            health_port=port("HEALTH_PORT", "8080"),
+            health_port=integer("HEALTH_PORT", "8080", 65535, "нужен номер порта"),
+            llm_base_url=llm_base_url,
+            llm_api_key=value("LLM_API_KEY").strip(),
+            llm_model=value("LLM_MODEL").strip(),
+            llm_timeout=integer("LLM_TIMEOUT", "90", 600, "нужен таймаут в секундах"),
+            history_max_messages=integer(
+                "HISTORY_MAX_MESSAGES", "12", 200, "нужно количество сообщений"
+            ),
+            history_max_chars=integer("HISTORY_MAX_CHARS", "12000", 200000, "нужен лимит символов"),
         )
