@@ -177,3 +177,36 @@ async def test_chat_history_and_settings_persist_and_are_isolated(database):
         assert await store.history(200, 10) == other_history
     finally:
         await pool.close()
+
+
+async def test_quiz_context_uses_completed_turns_of_current_chat(database):
+    settings, _, _, _ = database
+    pool = await create_pool(settings)
+    try:
+        store = ChatStore(pool)
+        await store.init()
+        await store.set_mode(100, "quiz")
+        await store.save_message(100, "user", "Неотвеченная тема")
+        assert await store.quiz_context(100) is None
+        topic = await store.save_message(100, "user", "Списки Python")
+        await store.save_message(100, "assistant", "Как добавить элемент?", reply_to=topic)
+        answer = await store.save_message(100, "user", "append")
+        await store.save_message(100, "assistant", "Верно! А как удалить?", reply_to=answer)
+        await store.save_message(100, "user", "Неотвеченная попытка")
+        await store.set_mode(200, "quiz")
+        other = await store.save_message(200, "user", "SQL")
+        await store.save_message(200, "assistant", "Для чего нужен JOIN?", reply_to=other)
+    finally:
+        await pool.close()
+
+    pool = await create_pool(settings)
+    try:
+        store = ChatStore(pool)
+        assert await store.quiz_context(100) == ("Списки Python", "Верно! А как удалить?")
+        await store.reset(100)
+        assert await store.quiz_context(100) is None
+        assert await store.quiz_context(200) == ("SQL", "Для чего нужен JOIN?")
+        await store.set_mode(200, "study")
+        assert await store.quiz_context(200) is None
+    finally:
+        await pool.close()

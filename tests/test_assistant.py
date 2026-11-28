@@ -58,6 +58,7 @@ def chat():
     store = create_autospec(ChatStore, instance=True)
     store.state.return_value = ChatState()
     store.history.return_value = []
+    store.quiz_context.return_value = None
     store.save_message.return_value = 10
     model = create_autospec(ModelClient, instance=True)
     model.name = "test-model"
@@ -100,7 +101,7 @@ async def test_start_lists_available_commands(chat):
     chat.model.complete.assert_not_awaited()
 
 
-@pytest.mark.parametrize("mode", ["study", "translate", "quiz"])
+@pytest.mark.parametrize("mode", ["study", "translate"])
 async def test_mode_command_updates_store_without_model_call(chat, mode):
     # Act
     replies = await chat.send(f"/{mode}", chat_id=17)
@@ -109,6 +110,88 @@ async def test_mode_command_updates_store_without_model_call(chat, mode):
     assert replies == [f"Режим /{mode} включён. История очищена."]
     chat.store.set_mode.assert_awaited_once_with(17, mode)
     chat.model.complete.assert_not_awaited()
+
+
+async def test_quiz_without_topic_invites_user_to_choose_one(chat):
+    replies = await chat.send("/quiz", chat_id=17)
+
+    chat.store.set_mode.assert_awaited_once_with(17, "quiz")
+    assert "тему" in " ".join(replies).lower()
+    chat.model.complete.assert_not_awaited()
+
+
+@pytest.mark.parametrize("inline_topic", [True, False])
+async def test_quiz_uses_topic_and_asks_one_question(chat, inline_topic):
+    topic = "Сортировка вставками"
+    first = "Как меняется отсортированная часть массива?"
+    second = "Какова сложность алгоритма?"
+    chat.model.complete.return_value = f"{first}\n{second}\nОтвет: за один шаг."
+    chat.store.state.return_value = ChatState("quiz", 0.3)
+
+    if inline_topic:
+        replies = await chat.send(f"/quiz {topic}")
+    else:
+        await chat.send("/quiz")
+        replies = await chat.send(topic)
+
+    chat.store.set_mode.assert_awaited_once_with(42, "quiz")
+    chat.model.complete.assert_awaited_once()
+    model_input = "\n".join(m["content"] for m in chat.model.complete.await_args.args[0])
+    assert topic in model_input
+    assert f"/quiz {topic}" not in model_input
+    visible = "\n".join(replies)
+    assert first in visible
+    assert second not in visible
+    assert "Ответ: за один шаг" not in visible
+    chat.store.save_message.assert_any_await(42, "user", topic)
+
+
+async def test_quiz_supplies_question_if_model_only_invites_questions(chat):
+    topic = "Поиск в ширину"
+    chat.store.state.return_value = ChatState("quiz", 0.3)
+    chat.model.complete.return_value = "Задавайте вопросы!"
+
+    replies = await chat.send(topic)
+
+    visible = "\n".join(replies)
+    assert topic.casefold() in visible.casefold()
+    assert visible.count("?") == 1
+    assert "Задавайте вопросы!" not in visible
+
+
+async def test_quiz_grades_answer_against_previous_question_and_continues(chat):
+    topic = "Алгоритмы на графах"
+    previous = "Какая структура данных нужна для поиска в ширину?"
+    answer = "Очередь"
+    following = "Как пометить посещённую вершину?"
+    chat.store.state.return_value = ChatState("quiz", 0.3)
+    chat.store.quiz_context.return_value = (topic, previous)
+    chat.model.complete.side_effect = ["ВЕРНО. Всё правильно.", following]
+
+    replies = await chat.send(answer)
+
+    assert chat.model.complete.await_count == 2
+    grading = chat.model.complete.await_args_list[0].args[0]
+    model_input = "\n".join(m["content"] for m in grading)
+    for text in (topic, previous, answer):
+        assert text in model_input
+    visible = "\n".join(replies)
+    assert "Всё правильно." in visible
+    assert following in visible
+
+
+async def test_quiz_partial_answer_gets_hint_and_same_question(chat):
+    question = "В каком порядке стек отдаёт элементы?"
+    chat.store.state.return_value = ChatState("quiz", 0.3)
+    chat.store.quiz_context.return_value = ("Стек", question)
+    chat.model.complete.return_value = "ПОВТОРИ. Подумай о порядке."
+
+    replies = await chat.send("По одному")
+
+    chat.model.complete.assert_awaited_once()
+    visible = "\n".join(replies)
+    assert "Подумай о порядке." in visible
+    assert question in visible
 
 
 async def test_reset_targets_calling_chat(chat):

@@ -103,6 +103,25 @@ class ChatStore:
             )
         return messages
 
+    async def quiz_context(self, chat_id: int) -> tuple[str, str] | None:
+        """Return the first answered topic and the latest quiz reply for this chat."""
+        row = await self.pool.fetchrow(
+            """
+            SELECT request.content AS topic, (
+                SELECT content FROM lab1_messages
+                WHERE chat_id = $1 AND role = 'assistant'
+                ORDER BY id DESC LIMIT 1
+            ) AS last_reply
+            FROM lab1_messages AS reply
+            JOIN lab1_messages AS request ON request.chat_id = reply.chat_id
+                AND request.id = reply.reply_to AND request.role = 'user'
+            WHERE reply.chat_id = $1 AND reply.role = 'assistant'
+            ORDER BY request.id LIMIT 1
+            """,
+            chat_id,
+        )
+        return (row["topic"], row["last_reply"]) if row else None
+
     async def save_message(
         self, chat_id: int, role: str, content: str, *, reply_to: int | None = None
     ) -> int:
