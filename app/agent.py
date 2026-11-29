@@ -3,7 +3,7 @@
 import asyncio
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import perf_counter
@@ -234,7 +234,13 @@ class Lab2Agent:
             return facts
         return reply if reply.split() == facts.split() else facts
 
-    async def confirm(self, owner_id: int, confirmation_id: UUID) -> str:
+    async def confirm(
+        self,
+        owner_id: int,
+        confirmation_id: UUID,
+        *,
+        write: Callable[[dict, tuple[int, UUID]], Awaitable[dict]] | None = None,
+    ) -> str:
         start = perf_counter()
         now = self.clock()
         validation, execution = "отклонена", "не выполнялось"
@@ -249,12 +255,13 @@ class Lab2Agent:
                 return "Подтверждение недействительно или истекло."
             validation = "пройдена"
             summary = {"длина текста": len(item.text), "время": item.remind_at.isoformat()}
-            await self.mcp.discover()
-            result = await self.mcp.call(
-                "add_reminder",
-                {"text": item.text, "remind_at": item.remind_at.isoformat()},
-                confirmed=(owner_id, confirmation_id),
-            )
+            args = {"text": item.text, "remind_at": item.remind_at.isoformat()}
+            trusted = (owner_id, confirmation_id)
+            if write is None:
+                await self.mcp.discover()
+                result = await self.mcp.call("add_reminder", args, confirmed=trusted)
+            else:
+                result = await write(args, trusted)
             if result["status"] != "ok":
                 execution = "ошибка инструмента"
                 return result["message"]

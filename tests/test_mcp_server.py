@@ -176,7 +176,7 @@ async def test_independent_stdio_client_discovers_schema_reads_and_cannot_write(
     async with stdio_client(server) as streams, ClientSession(*streams) as client:
         await client.initialize()
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-        assert set(tools) == {"get_weather", "get_schedule", "add_reminder"}
+        assert set(tools) == {"get_weather", "get_schedule", "add_reminder", "search_materials"}
         for tool in tools.values():
             assert tool.inputSchema["additionalProperties"] is False
             assert tool.outputSchema["type"] == "object"
@@ -189,10 +189,14 @@ async def test_independent_stdio_client_discovers_schema_reads_and_cannot_write(
         }
         empty = await client.call_tool("get_schedule", {"date": "2026-10-13"})
         assert empty.structuredContent == {"status": "ok", "date": "2026-10-13", "lessons": []}
-        (resource,) = (await client.list_resources()).resources
-        assert str(resource.uri) == "schedule://current-week"
+        resources = {str(item.uri): item for item in (await client.list_resources()).resources}
+        resource = resources["schedule://current-week"]
         week = await client.read_resource(resource.uri)
         assert len(json.loads(week.contents[0].text)["days"]) == 7
+        catalog = await client.read_resource(resources["materials://catalog"].uri)
+        assert len(json.loads(catalog.contents[0].text)["documents"]) == 3
+        result = await client.call_tool("search_materials", {"query": "Что такое MCP?", "limit": 1})
+        assert result.structuredContent["matches"][0]["id"] == "mcp"
         denied = await client.call_tool(
             "add_reminder", {"text": "Позвонить", "remind_at": "2099-01-01T10:00:00Z"}
         )

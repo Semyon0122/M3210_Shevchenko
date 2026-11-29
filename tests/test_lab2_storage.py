@@ -114,7 +114,12 @@ async def test_timezone_and_audit_survive_reinit_and_preserve_lab1(store):
 async def test_trusted_stdio_confirmation_binds_owner_and_arguments(database, store):
     settings, _, _, _ = database
     mcp = McpClient(settings)
-    assert set(await mcp.discover()) == {"get_weather", "get_schedule", "add_reminder"}
+    assert set(await mcp.discover()) == {
+        "get_weather",
+        "get_schedule",
+        "add_reminder",
+        "search_materials",
+    }
     assert "schedule://current-week" in mcp.resources
     now = datetime.now(UTC)
     remind_at = (now + timedelta(hours=1)).replace(microsecond=0)

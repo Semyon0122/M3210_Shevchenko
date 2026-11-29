@@ -8,6 +8,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import aiohttp
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from app.lab3.contracts import City
+
 GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 Nonempty = Annotated[str, StringConstraints(min_length=1, strip_whitespace=True)]
@@ -86,28 +88,44 @@ def match_places(places: list[Place], name: str, qualifiers: list[str]) -> list[
     return exact or matches
 
 
-async def weather(city: str) -> dict:
+async def _locate(session: aiohttp.ClientSession, city: str) -> list[City]:
     name, *qualifiers = [part.strip() for part in city.split(",")]
+    raw = await get_json(session, GEOCODING_URL, {"name": name, "language": "ru", "count": 100})
+    locations = SearchResponse.model_validate(raw)
+    if "results" not in raw and locations.generationtime_ms is None:
+        raise ValueError("Invalid geocoding response")
+    return [
+        City(
+            name=place.name,
+            country=place.country_label,
+            region=region,
+            latitude=place.latitude,
+            longitude=place.longitude,
+        )
+        for place, region in match_places(locations.results, name, qualifiers)
+    ]
+
+
+async def geocode(city: str) -> list[City]:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+        return await _locate(session, city)
+
+
+async def weather(city: str, *, selected: City | None = None) -> dict:
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
-            raw = await get_json(
-                session, GEOCODING_URL, {"name": name, "language": "ru", "count": 100}
-            )
-            locations = SearchResponse.model_validate(raw)
-            if "results" not in raw and locations.generationtime_ms is None:
-                raise ValueError("Invalid geocoding response")
-            matches = match_places(locations.results, name, qualifiers)
+            matches = [selected] if selected is not None else await _locate(session, city)
             if not matches:
                 return {"status": "error", "code": "not_found", "message": "Город не найден."}
             if len(matches) > 1:
                 return {
                     "status": "ambiguous",
                     "options": [
-                        {"city": p.name, "country": p.country_label, "region": region}
-                        for p, region in matches
+                        {"city": item.name, "country": item.country, "region": item.region}
+                        for item in matches
                     ],
                 }
-            place, _ = matches[0]
+            place = matches[0]
             raw = await get_json(
                 session,
                 FORECAST_URL,
@@ -126,7 +144,7 @@ async def weather(city: str) -> dict:
             return {
                 "status": "ok",
                 "city": place.name,
-                "country": place.country_label,
+                "country": place.country,
                 "temperature_c": forecast.current.temperature_2m,
                 "weather_code": forecast.current.weather_code,
                 "wind_speed": forecast.current.wind_speed_10m,

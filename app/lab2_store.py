@@ -59,6 +59,8 @@ class Lab2Store:
                     confirmation_id uuid NOT NULL UNIQUE REFERENCES lab2_confirmations(id),
                     created_at timestamptz NOT NULL
                 );
+                ALTER TABLE lab2_confirmations
+                    ADD COLUMN IF NOT EXISTS origin text NOT NULL DEFAULT 'lab2';
                 CREATE TABLE IF NOT EXISTS lab2_audit (
                     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
                     owner_id bigint NOT NULL,
@@ -99,6 +101,8 @@ class Lab2Store:
         remind_at: datetime,
         timezone: str,
         now: datetime,
+        *,
+        origin: str = "lab2",
     ) -> Prepared:
         if not text.strip() or len(text) > 500:
             raise ValueError("Нужен текст напоминания длиной от 1 до 500 символов.")
@@ -109,8 +113,8 @@ class Lab2Store:
                 await connection.execute(
                     """
                     INSERT INTO lab2_confirmations
-                        (id, owner_id, update_id, text, remind_at, timezone, expires_at)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7)
+                        (id, owner_id, update_id, text, remind_at, timezone, expires_at, origin)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                     ON CONFLICT (owner_id, update_id) DO NOTHING
                     """,
                     uuid4(),
@@ -120,6 +124,7 @@ class Lab2Store:
                     remind_at,
                     timezone,
                     now + CONFIRMATION_TTL,
+                    origin,
                 )
             # Также возвращаем исходную операцию при поздней повторной доставке update.
             row = await connection.fetchrow(
@@ -133,6 +138,18 @@ class Lab2Store:
             if row is None:
                 raise ValueError("Время напоминания должно быть в будущем.")
             return Prepared(**row)
+
+    async def eligible_for_lab3(self, owner_id: int, confirmation_id: UUID) -> bool:
+        return bool(
+            await self.pool.fetchval(
+                """
+            SELECT true FROM lab2_confirmations WHERE owner_id=$1 AND id=$2
+                AND (origin='lab3_schedule' OR status='created')
+            """,
+                owner_id,
+                confirmation_id,
+            )
+        )
 
     async def get(self, owner_id: int, confirmation_id: UUID) -> Prepared | None:
         row = await self.pool.fetchrow(

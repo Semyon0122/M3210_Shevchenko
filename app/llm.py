@@ -6,6 +6,8 @@ from uuid import uuid4
 
 import aiohttp
 
+from app.lab3.tracing import Span, stage
+
 logger = logging.getLogger(__name__)
 
 
@@ -51,6 +53,12 @@ class ModelClient:
         return await self._request(messages, temperature, tools=tools)
 
     async def _request(self, messages: list[dict[str, str]], temperature: float, **options) -> dict:
+        with stage("llm", "completion", model=self.name) as observation:
+            return await self._exchange(messages, temperature, observation, **options)
+
+    async def _exchange(
+        self, messages: list[dict[str, str]], temperature: float, observation: Span, **options
+    ) -> dict:
         request_id = uuid4().hex
         start = perf_counter()
         outcome = "interrupted"
@@ -94,6 +102,10 @@ class ModelClient:
             outcome = "unavailable"
             raise ModelError("Сервис модели сейчас недоступен. Попробуй ещё раз позже.") from None
         finally:
+            observation.input_tokens = usage.get("prompt_tokens")
+            observation.output_tokens = usage.get("completion_tokens")
+            if outcome != "ok":
+                observation.fail(outcome)
             logger.info(
                 "Запрос LLM завершён: id=%s model=%s result=%s temperature=%s elapsed_ms=%.0f "
                 "tokens=%s",

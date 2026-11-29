@@ -11,6 +11,7 @@ from aiogram.types import CallbackQuery, Chat, Message, Update, User
 from app.config import Settings
 from app.dialogs import ChatState, ChatStore
 from app.handlers.assistant import create_router
+from app.lab3.contracts import City
 from app.prompts import MODE_PROMPTS
 
 OWNER = User(id=71, is_bot=False, first_name="Студент")
@@ -39,9 +40,9 @@ def conversation():
     )
     dispatcher.include_router(create_router())
 
-    async def deliver(event):
+    async def deliver(event, **data):
         bot.session.reset_mock()
-        await dispatcher.feed_update(bot, Update(update_id=537, **event))
+        await dispatcher.feed_update(bot, Update(update_id=537, **event), **data)
         return [call.args[1] for call in bot.session.await_args_list]
 
     return SimpleNamespace(deliver=deliver, agent=agent, model=model, store=store)
@@ -139,3 +140,36 @@ async def test_invalid_buttons_cannot_reach_agent(conversation, data, chat_type)
     await conversation.deliver({"callback_query": callback})
     conversation.agent.confirm.assert_not_awaited()
     conversation.agent.cancel.assert_not_awaited()
+
+
+async def test_city_and_trace_commands_use_separate_trusted_identities(conversation, monkeypatch):
+    city = City(
+        name="Казань", country="Россия", region="Татарстан", latitude=55.79, longitude=49.12
+    )
+    choice = uuid4()
+    delivery, traces = AsyncMock(), AsyncMock()
+    delivery.propose_cities.return_value = [(choice, city)]
+    traces.describe.return_value = "Трасса"
+    monkeypatch.setattr("app.handlers.lab3.geocode", AsyncMock(return_value=[city]))
+    context = {"delivery_store": delivery, "traces": traces}
+    output = await conversation.deliver({"message": message("/city Казань, Россия")}, **context)
+    assert "Казань, Татарстан, Россия" in output[-1].text
+    assert delivery.propose_cities.await_args.args[:2] == (OWNER.id, [city])
+    delivery.remember_destination.assert_awaited_once_with(OWNER.id, 42)
+    delivery.select_city.assert_not_awaited()
+
+    output = await conversation.deliver({"message": message("/trace last")}, **context)
+    assert output[-1].text == "Трасса"
+    traces.describe.assert_awaited_once_with(OWNER.id, None)
+    traces.record.assert_awaited_once()
+
+
+async def test_group_update_does_not_register_notification_destination(conversation):
+    delivery, traces = AsyncMock(), AsyncMock()
+    await conversation.deliver(
+        {"message": message("/briefing_on", chat_type="group")},
+        delivery_store=delivery,
+        traces=traces,
+    )
+    delivery.remember_destination.assert_not_awaited()
+    delivery.set_briefing.assert_not_awaited()

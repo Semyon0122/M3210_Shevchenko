@@ -1,6 +1,7 @@
 """Lab 2 MCP server. Start with python -m app.mcp_server (stdio)."""
 
 import asyncio
+import json
 import os
 from datetime import UTC, date, datetime
 from typing import Annotated, Literal
@@ -15,6 +16,8 @@ from mcp.server.stdio import stdio_server
 from pydantic import AnyUrl, BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
 
 from app.lab2_store import Lab2Store
+from app.lab3.contracts import City, Passage
+from app.materials import CATALOG, CATALOG_URI, search
 from app.schedule import Lesson, current_week, lessons_for
 from app.weather import weather
 
@@ -39,6 +42,11 @@ class ReminderArgs(Contract):
             pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]+)?)?(Z|[+-][0-9]{2}:[0-9]{2})$"
         ),
     ]
+
+
+class SearchArgs(Contract):
+    query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
+    limit: int = Field(default=5, ge=1, le=5)
 
 
 class ToolError(Contract):
@@ -84,6 +92,11 @@ class ReminderResult(Contract):
     created: bool
 
 
+class SearchResult(Contract):
+    status: Literal["ok"]
+    matches: list[Passage] = Field(max_length=5)
+
+
 def tool(name: str, description: str, arguments: type[Contract], result, read_only: bool):
     return types.Tool(
         name=name,
@@ -116,8 +129,16 @@ TOOLS = [
         ReminderResult,
         False,
     ),
+    tool(
+        "search_materials",
+        "Поиск фрагментов в локальных учебных материалах.",
+        SearchArgs,
+        SearchResult,
+        True,
+    ),
 ]
 WEEK_URI = AnyUrl("schedule://current-week")
+MATERIALS_URI = AnyUrl(CATALOG_URI)
 server = Server("itmo-student-tools")
 
 
@@ -165,7 +186,16 @@ async def write_reminder(args: ReminderArgs, now: datetime) -> dict:
 async def call_tool(name: str, arguments: dict) -> dict:
     try:
         if name == "get_weather":
-            return await weather(WeatherArgs.model_validate(arguments).city)
+            city = WeatherArgs.model_validate(arguments).city
+            location = os.environ.get("LAB3_VERIFIED_WEATHER")
+            selected = City.model_validate_json(location) if location else None
+            if selected is not None and selected.name != city:
+                return error(
+                    "invalid_arguments", "Город не совпадает с доверенным местоположением."
+                )
+            if selected is None:
+                return await weather(city)
+            return await weather(city, selected=selected)
         if name == "get_schedule":
             day = date.fromisoformat(ScheduleArgs.model_validate(arguments).date)
             try:
@@ -175,6 +205,13 @@ async def call_tool(name: str, arguments: dict) -> dict:
             return {"status": "ok", "date": day.isoformat(), "lessons": lessons}
         if name == "add_reminder":
             return await write_reminder(ReminderArgs.model_validate(arguments), datetime.now(UTC))
+        if name == "search_materials":
+            args = SearchArgs.model_validate(arguments)
+            try:
+                matches = await asyncio.to_thread(search, args.query, args.limit)
+            except OSError:
+                return error("unavailable", "Учебные материалы недоступны.")
+            return {"status": "ok", "matches": [match.model_dump() for match in matches]}
     except ValueError:
         return error("invalid_arguments", "Проверьте формат и значения аргументов.")
     return error("unknown_tool", "Неизвестный инструмент.")
@@ -198,12 +235,18 @@ async def list_resources() -> list[types.Resource]:
     return [
         types.Resource(
             uri=WEEK_URI, name="Расписание на текущую неделю", mimeType="application/json"
-        )
+        ),
+        types.Resource(
+            uri=MATERIALS_URI, name="Каталог учебных материалов", mimeType="application/json"
+        ),
     ]
 
 
 @server.read_resource()
 async def read_resource(uri: AnyUrl):
+    if uri == MATERIALS_URI:
+        text = json.dumps({"documents": [doc.model_dump() for doc in CATALOG]}, ensure_ascii=False)
+        return [ReadResourceContents(content=text, mime_type="application/json")]
     if uri != WEEK_URI:
         raise ValueError("Неизвестный ресурс.")
     try:

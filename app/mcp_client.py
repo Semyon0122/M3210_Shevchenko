@@ -1,6 +1,7 @@
 """Discovery and calls to the private stdio MCP server."""
 
 import asyncio
+import json
 import logging
 import sys
 from collections.abc import AsyncIterator
@@ -11,8 +12,10 @@ from uuid import UUID
 from jsonschema import Draft202012Validator
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
+from pydantic import AnyUrl
 
 from app.config import Settings
+from app.lab3.contracts import City
 
 logger = logging.getLogger(__name__)
 WEEK_RESOURCE = "schedule://current-week"
@@ -72,6 +75,7 @@ class McpClient:
         arguments: dict,
         *,
         confirmed: tuple[int, UUID] | None = None,
+        location: City | None = None,
     ) -> dict:
         tool = self.tools.get(name)
         if tool is None:
@@ -82,7 +86,7 @@ class McpClient:
             raise ToolError("Действие через MCP недоступно.")
         if not Draft202012Validator(tool.inputSchema).is_valid(arguments):
             raise ToolError("Аргументы не соответствуют схеме инструмента.")
-        trusted = None
+        trusted = {}
         if confirmed:
             owner, confirmation = confirmed
             trusted = {
@@ -94,6 +98,12 @@ class McpClient:
                 "LAB2_DB_USER": self.settings.postgres_user,
                 "LAB2_DB_PASSWORD": self.settings.postgres_password,
             }
+        if location is not None:
+            if name != "get_weather" or arguments.get("city") != location.name:
+                raise ToolError(
+                    "Доверенное местоположение относится только к прогнозу этого города."
+                )
+            trusted["LAB3_VERIFIED_WEATHER"] = location.model_dump_json()
         try:
             async with self._connect(trusted) as session:
                 result = await session.call_tool(name, arguments)
@@ -110,3 +120,20 @@ class McpClient:
         if result.isError and payload.get("status") != "error":
             raise ToolError("Инструмент завершился ошибкой.")
         return payload
+
+    async def read_resource(self, uri: str) -> dict:
+        if uri not in self.resources:
+            raise ToolError("Ресурс недоступен.")
+        try:
+            async with self._connect() as session:
+                response = await session.read_resource(AnyUrl(uri))
+            (content,) = response.contents
+            if not isinstance(content, types.TextResourceContents) or len(content.text) > 32_000:
+                raise ValueError("Unexpected resource payload")
+            result = json.loads(content.text)
+            if not isinstance(result, dict):
+                raise ValueError("Unexpected resource payload")
+            return result
+        except Exception as exc:
+            logger.warning("MCP: ошибка чтения ресурса (%s)", type(exc).__name__)
+            raise ToolError("Не удалось прочитать ресурс.") from None

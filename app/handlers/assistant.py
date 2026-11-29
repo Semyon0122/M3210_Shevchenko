@@ -15,12 +15,15 @@ from aiogram.types import Message, Update
 from app.config import Settings
 from app.dialogs import ChatStore, ContextLimitError, build_messages
 from app.handlers.lab2 import AGENT_HELP, register_agent_handlers, send_reply
+from app.handlers.lab3 import LAB3_HELP, register_lab3_handlers
 from app.llm import ModelClient, ModelError
 from app.prompts import MODE_PROMPTS
 from app.quiz import quiz_reply
 
 if TYPE_CHECKING:
     from app.agent import Lab2Agent
+    from app.lab3.delivery_store import DeliveryStore
+    from app.lab3.supervisor import Supervisor
 
 TEMPERATURES = {"0.0": 0.0, "0.3": 0.3, "0.7": 0.7, "1.0": 1.0}
 HELP_TEXT = (
@@ -38,8 +41,13 @@ CONTEXT_ERROR_TEXT = (
 )
 
 
-async def show_help(message: Message, agent: Lab2Agent | None = None) -> None:
-    await message.answer(HELP_TEXT + (AGENT_HELP if agent is not None else ""), parse_mode=None)
+async def show_help(
+    message: Message,
+    agent: Lab2Agent | Supervisor | None = None,
+    delivery_store: DeliveryStore | None = None,
+) -> None:
+    text = HELP_TEXT + (AGENT_HELP if agent is not None else "")
+    await message.answer(text + (LAB3_HELP if delivery_store is not None else ""), parse_mode=None)
 
 
 async def switch_mode(
@@ -114,7 +122,7 @@ async def answer_text(
     model: ModelClient,
     settings: Settings,
     event_update: Update | None = None,
-    agent: Lab2Agent | None = None,
+    agent: Lab2Agent | Supervisor | None = None,
 ) -> None:
     prompt = message.text
     if not prompt or not prompt.strip():
@@ -132,7 +140,7 @@ async def answer_prompt(
     model: ModelClient,
     settings: Settings,
     event_update: Update | None = None,
-    agent: Lab2Agent | None = None,
+    agent: Lab2Agent | Supervisor | None = None,
 ) -> None:
     chat_id = message.chat.id
     state = await store.state(chat_id)
@@ -191,6 +199,7 @@ def create_router() -> Router:
     router.message.register(show_or_set_temperature, Command("settings"))
     router.message.register(reset_history, Command("reset"))
     register_agent_handlers(router)
+    register_lab3_handlers(router)
     router.message.register(
         show_help,
         F.entities[0].type == MessageEntityType.BOT_COMMAND,

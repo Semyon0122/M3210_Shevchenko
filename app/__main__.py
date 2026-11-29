@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import logging
+from functools import partial
 
 from aiogram import Dispatcher
 from aiohttp import ClientSession
@@ -12,6 +13,10 @@ from app.dialogs import ChatStore
 from app.handlers.assistant import create_router
 from app.health import HealthState, start_health_server
 from app.lab2_store import Lab2Store
+from app.lab3.delivery_store import DeliveryStore
+from app.lab3.notifications import NotificationWorker, telegram_send
+from app.lab3.supervisor import Supervisor
+from app.lab3.tracing import TraceStore
 from app.llm import ModelClient
 from app.logging_setup import configure_logging
 from app.mcp_client import McpClient
@@ -41,6 +46,11 @@ async def run(settings: Settings) -> None:
         await store.init()
         lab2_store = Lab2Store(state.pool)
         await lab2_store.init()
+        delivery_store = DeliveryStore(state.pool)
+        await delivery_store.init()
+        traces = TraceStore(state.pool)
+        await traces.init()
+        await traces.prune()
         mcp = McpClient(settings)
         await mcp.discover()
         dispatcher = Dispatcher()
@@ -63,13 +73,22 @@ async def run(settings: Settings) -> None:
                     settings.lab2_model,
                     settings.llm_timeout,
                 )
-            agent = Lab2Agent(
+            legacy = Lab2Agent(
                 agent_model,
                 mcp,
                 lab2_store,
                 chat_model=model,
                 routing_mode=settings.lab2_routing_mode,
                 schedule_zone=settings.lab2_schedule_timezone,
+            )
+            agent = Supervisor(legacy, delivery_store)
+            worker = NotificationWorker(
+                delivery_store,
+                traces,
+                agent.schedule,
+                agent.knowledge,
+                agent.lifestyle,
+                partial(telegram_send, bot),
             )
             state.polling_task = asyncio.create_task(
                 dispatcher.start_polling(
@@ -78,13 +97,20 @@ async def run(settings: Settings) -> None:
                     store=store,
                     model=model,
                     agent=agent,
+                    delivery_store=delivery_store,
+                    traces=traces,
                     settings=settings,
                     allowed_updates=dispatcher.resolve_used_update_types(),
                     close_bot_session=False,
                 )
             )
             state.initialized = True
-            await state.polling_task
+            worker_task = asyncio.create_task(worker.run())
+            try:
+                await state.polling_task
+            finally:
+                worker_task.cancel()
+                await asyncio.gather(worker_task, return_exceptions=True)
     finally:
         state.initialized = False
         if state.polling_task and not state.polling_task.done():

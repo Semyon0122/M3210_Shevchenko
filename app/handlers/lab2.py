@@ -11,6 +11,8 @@ from aiogram.filters import Command, CommandObject
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from app.lab3.tracing import stage
+
 if TYPE_CHECKING:
     from app.agent import Lab2Agent
 
@@ -52,9 +54,10 @@ async def send_reply(message: Message, text: str, confirmation_id: UUID | None =
         )
     for start in range(0, len(text), TELEGRAM_TEXT_LIMIT):
         end = start + TELEGRAM_TEXT_LIMIT
-        await message.answer(
-            text[start:end], parse_mode=None, reply_markup=markup if end >= len(text) else None
-        )
+        with stage("telegram", "reply"):
+            await message.answer(
+                text[start:end], parse_mode=None, reply_markup=markup if end >= len(text) else None
+            )
 
 
 async def agent_command(
