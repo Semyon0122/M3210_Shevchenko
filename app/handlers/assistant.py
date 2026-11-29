@@ -1,22 +1,28 @@
 """Telegram-команды и обработка запросов к ассистенту."""
 
+from __future__ import annotations
+
 import asyncio
 from contextlib import suppress
+from typing import TYPE_CHECKING
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatAction, ChatType, MessageEntityType
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject
-from aiogram.types import Message
+from aiogram.types import Message, Update
 
 from app.config import Settings
 from app.dialogs import ChatStore, ContextLimitError, build_messages
+from app.handlers.lab2 import AGENT_HELP, register_agent_handlers, send_reply
 from app.llm import ModelClient, ModelError
 from app.prompts import MODE_PROMPTS
 from app.quiz import quiz_reply
 
+if TYPE_CHECKING:
+    from app.agent import Lab2Agent
+
 TEMPERATURES = {"0.0": 0.0, "0.3": 0.3, "0.7": 0.7, "1.0": 1.0}
-TELEGRAM_TEXT_LIMIT = 4096
 HELP_TEXT = (
     "Я учебный AI-ассистент. Напишите вопрос, чтобы начать.\n\n"
     "/study — объяснения по программированию\n"
@@ -32,8 +38,8 @@ CONTEXT_ERROR_TEXT = (
 )
 
 
-async def show_help(message: Message) -> None:
-    await message.answer(HELP_TEXT, parse_mode=None)
+async def show_help(message: Message, agent: Lab2Agent | None = None) -> None:
+    await message.answer(HELP_TEXT + (AGENT_HELP if agent is not None else ""), parse_mode=None)
 
 
 async def switch_mode(
@@ -102,14 +108,20 @@ async def show_typing(bot: Bot, chat_id: int) -> None:
 
 
 async def answer_text(
-    message: Message, bot: Bot, store: ChatStore, model: ModelClient, settings: Settings
+    message: Message,
+    bot: Bot,
+    store: ChatStore,
+    model: ModelClient,
+    settings: Settings,
+    event_update: Update | None = None,
+    agent: Lab2Agent | None = None,
 ) -> None:
     prompt = message.text
     if not prompt or not prompt.strip():
         return
     chat_id = message.chat.id
     async with store.lock(chat_id):
-        await answer_prompt(message, prompt, bot, store, model, settings)
+        await answer_prompt(message, prompt, bot, store, model, settings, event_update, agent)
 
 
 async def answer_prompt(
@@ -119,10 +131,13 @@ async def answer_prompt(
     store: ChatStore,
     model: ModelClient,
     settings: Settings,
+    event_update: Update | None = None,
+    agent: Lab2Agent | None = None,
 ) -> None:
     chat_id = message.chat.id
     state = await store.state(chat_id)
     user_message_id = await store.save_message(chat_id, "user", prompt)
+    confirmation_id = None
     typing = asyncio.create_task(show_typing(bot, chat_id))
     try:
         if state.mode == "quiz":
@@ -138,7 +153,21 @@ async def answer_prompt(
             messages = build_messages(
                 MODE_PROMPTS[state.mode], history, prompt, settings.history_max_chars
             )
-            reply = await model.complete(messages, state.temperature)
+            if (
+                state.mode == "study"
+                and agent is not None
+                and message.from_user is not None
+                and event_update is not None
+            ):
+                result = await agent.respond(
+                    owner_id=message.from_user.id,
+                    update_id=event_update.update_id,
+                    messages=messages,
+                    temperature=state.temperature,
+                )
+                reply, confirmation_id = result.text, result.confirmation_id
+            else:
+                reply = await model.complete(messages, state.temperature)
     except ContextLimitError:
         await message.answer(CONTEXT_ERROR_TEXT, parse_mode=None)
         return
@@ -151,8 +180,7 @@ async def answer_prompt(
         await message.answer(MODEL_ERROR_TEXT, parse_mode=None)
         return
     await store.save_message(chat_id, "assistant", reply, reply_to=user_message_id)
-    for start in range(0, len(reply), TELEGRAM_TEXT_LIMIT):
-        await message.answer(reply[start : start + TELEGRAM_TEXT_LIMIT], parse_mode=None)
+    await send_reply(message, reply, confirmation_id)
 
 
 def create_router() -> Router:
@@ -162,6 +190,7 @@ def create_router() -> Router:
     router.message.register(switch_mode, Command(*MODE_PROMPTS))
     router.message.register(show_or_set_temperature, Command("settings"))
     router.message.register(reset_history, Command("reset"))
+    register_agent_handlers(router)
     router.message.register(
         show_help,
         F.entities[0].type == MessageEntityType.BOT_COMMAND,

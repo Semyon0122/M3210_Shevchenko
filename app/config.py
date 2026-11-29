@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiogram.utils.token import TokenValidationError, validate_token
 from dotenv import dotenv_values
@@ -31,6 +32,10 @@ class Settings:
     llm_timeout: int = 90
     history_max_messages: int = 12
     history_max_chars: int = 12000
+    lab2_model: str = ""
+    lab2_routing_mode: str = "structured"
+    lab2_schedule_file: str = ""
+    lab2_schedule_timezone: str = "Europe/Moscow"
 
     def require_llm(self) -> None:
         for name, value in {
@@ -110,6 +115,14 @@ class Settings:
                 raise ConfigError(
                     "LLM_BASE_URL: укажите базовый URL HTTP(S) API без ключа и /chat/completions."
                 ) from None
+        routing_mode = value("LAB2_ROUTING_MODE", "structured").strip()
+        if routing_mode not in {"structured", "native"}:
+            raise ConfigError("LAB2_ROUTING_MODE: используйте structured или native.")
+        schedule_zone = value("LAB2_SCHEDULE_TIMEZONE", "Europe/Moscow").strip()
+        try:
+            ZoneInfo(schedule_zone)
+        except (ValueError, ZoneInfoNotFoundError):
+            raise ConfigError("LAB2_SCHEDULE_TIMEZONE: укажите существующую зону IANA.") from None
         return cls(
             bot_token=token,
             postgres_password=password,
@@ -128,4 +141,8 @@ class Settings:
                 "HISTORY_MAX_MESSAGES", "12", 200, "нужно количество сообщений"
             ),
             history_max_chars=integer("HISTORY_MAX_CHARS", "12000", 200000, "нужен лимит символов"),
+            lab2_model=value("LAB2_MODEL").strip(),
+            lab2_routing_mode=routing_mode,
+            lab2_schedule_file=value("LAB2_SCHEDULE_FILE").strip(),
+            lab2_schedule_timezone=schedule_zone,
         )

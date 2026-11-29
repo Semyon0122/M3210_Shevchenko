@@ -29,6 +29,28 @@ class ModelClient:
         self.name = model
 
     async def complete(self, messages: list[dict[str, str]], temperature: float) -> str:
+        reply = await self._request(messages, temperature)
+        return reply["content"]
+
+    async def structured(
+        self, messages: list[dict[str, str]], temperature: float, schema: dict
+    ) -> str:
+        reply = await self._request(
+            messages,
+            temperature,
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": "agent_result", "schema": schema, "strict": True},
+            },
+        )
+        return reply["content"]
+
+    async def with_tools(
+        self, messages: list[dict[str, str]], temperature: float, tools: list[dict]
+    ) -> dict:
+        return await self._request(messages, temperature, tools=tools)
+
+    async def _request(self, messages: list[dict[str, str]], temperature: float, **options) -> dict:
         request_id = uuid4().hex
         start = perf_counter()
         outcome = "interrupted"
@@ -38,7 +60,12 @@ class ModelClient:
             async with self._session.post(
                 self._url,
                 headers=self._headers,
-                json={"model": self.name, "messages": messages, "temperature": temperature},
+                json={
+                    "model": self.name,
+                    "messages": messages,
+                    "temperature": temperature,
+                    **options,
+                },
                 timeout=self._timeout,
                 allow_redirects=False,
             ) as response:
@@ -47,12 +74,16 @@ class ModelClient:
                     raise ModelError("Сервис модели сейчас недоступен. Попробуй ещё раз позже.")
                 payload = await response.json()
 
-            content = payload["choices"][0]["message"]["content"]
-            if not isinstance(content, str) or not content.strip():
+            message = payload["choices"][0]["message"]
+            content = message.get("content") if isinstance(message, dict) else None
+            tool_calls = isinstance(message, dict) and message.get("tool_calls")
+            if not (isinstance(content, str) and content.strip()) and not (
+                "tools" in options and isinstance(tool_calls, list) and tool_calls
+            ):
                 raise ValueError("Отсутствует текст ответа")
             usage = _token_usage(payload.get("usage"))
             outcome = "ok"
-            return content
+            return message
         except TimeoutError:
             outcome = "timeout"
             raise ModelError("Модель не успела ответить. Попробуй ещё раз.") from None

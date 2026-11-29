@@ -5,13 +5,16 @@ import logging
 from aiogram import Dispatcher
 from aiohttp import ClientSession
 
+from app.agent import Lab2Agent
 from app.config import ConfigError, Settings
 from app.db import create_pool
 from app.dialogs import ChatStore
 from app.handlers.assistant import create_router
 from app.health import HealthState, start_health_server
+from app.lab2_store import Lab2Store
 from app.llm import ModelClient
 from app.logging_setup import configure_logging
+from app.mcp_client import McpClient
 from app.telegram import create_bot
 
 logger = logging.getLogger("app")
@@ -36,6 +39,10 @@ async def run(settings: Settings) -> None:
         logger.info("Telegram доступен. Бот @%s запускает polling.", me.username)
         store = ChatStore(state.pool)
         await store.init()
+        lab2_store = Lab2Store(state.pool)
+        await lab2_store.init()
+        mcp = McpClient(settings)
+        await mcp.discover()
         dispatcher = Dispatcher()
         dispatcher.include_router(create_router())
         runner = await start_health_server(state, settings.health_port)
@@ -47,12 +54,30 @@ async def run(settings: Settings) -> None:
                 settings.llm_model,
                 settings.llm_timeout,
             )
+            agent_model = model
+            if settings.lab2_model and settings.lab2_model != settings.llm_model:
+                agent_model = ModelClient(
+                    session,
+                    settings.llm_base_url,
+                    settings.llm_api_key,
+                    settings.lab2_model,
+                    settings.llm_timeout,
+                )
+            agent = Lab2Agent(
+                agent_model,
+                mcp,
+                lab2_store,
+                chat_model=model,
+                routing_mode=settings.lab2_routing_mode,
+                schedule_zone=settings.lab2_schedule_timezone,
+            )
             state.polling_task = asyncio.create_task(
                 dispatcher.start_polling(
                     bot,
                     db=state.pool,
                     store=store,
                     model=model,
+                    agent=agent,
                     settings=settings,
                     allowed_updates=dispatcher.resolve_used_update_types(),
                     close_bot_session=False,
